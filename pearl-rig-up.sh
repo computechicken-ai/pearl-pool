@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================
 # pearl-rig-up.sh  --  ONE command to point any rig at YOUR Pearl pool.
-# Run on any vast rig:   bash pearl-rig-up.sh
-# Auto-detects vast instance id + GPU model. No per-rig editing.
-# Safe to re-run: it kills old miners/reporters first (no stacking).
+# Run on any vast rig:   curl -sL <raw-url> | bash
+# Auto-detects vast id (best effort) + GPU name. Reports REAL GPU name to dash.
+# Safe to re-run: kills old miners/reporters first.
 # ============================================================
-
-# ---- your pool (the only things hardcoded; change here if your IP changes) ----
 MAC_IP="173.239.94.174"
 POOL_PORT="3333"
 STATS_PORT="9101"
@@ -22,20 +20,34 @@ pkill -9 -f SRBMiner-MULTI  2>/dev/null
 pkill -9 -f srb-report.sh   2>/dev/null
 sleep 2
 
-echo "==> [2/6] detecting this rig's vast id + GPU model"
-# vast id: try common env vars, then the C.XXXXXXXX in the hostname, else 'rig'
-VASTID="${CONTAINER_ID:-${VAST_CONTAINERLABEL:-}}"
-VASTID="$(echo "$VASTID" | grep -oE '[0-9]{5,}' | head -1)"
+echo "==> [2/6] detecting this rig's id + GPU"
+# Try, in order: vast env vars, the C.NNNNN in the SSH-set hostname / machine-id,
+# /etc/hostname, container env files, then fall back to the short docker hostname.
+VASTID=""
+for v in "$CONTAINER_ID" "$VAST_CONTAINERLABEL" "$VAST_INSTANCE_ID" "$INSTANCE_ID"; do
+  cand="$(echo "$v" | grep -oE '[0-9]{6,}' | head -1)"
+  [ -n "$cand" ] && { VASTID="$cand"; break; }
+done
+# vast often writes the label like "C.40177428" into these files:
 if [ -z "$VASTID" ]; then
-  VASTID="$(hostname | grep -oE '[0-9]{5,}' | head -1)"
+  for f in /etc/hostname /proc/sys/kernel/hostname /root/.vast_containerlabel; do
+    cand="$(grep -hoE 'C\.[0-9]{6,}' "$f" 2>/dev/null | grep -oE '[0-9]{6,}' | head -1)"
+    [ -n "$cand" ] && { VASTID="$cand"; break; }
+  done
 fi
-[ -z "$VASTID" ] && VASTID="$(date +%s | tail -c 7)"   # last-resort unique-ish
+# environment dump sometimes carries it
+if [ -z "$VASTID" ]; then
+  cand="$(env | grep -oE 'C\.[0-9]{6,}' | grep -oE '[0-9]{6,}' | head -1)"
+  [ -n "$cand" ] && VASTID="$cand"
+fi
+# last resort: short, STABLE docker hostname (unique per rig, persists for its life)
+[ -z "$VASTID" ] && VASTID="$(hostname | cut -c1-8)"
 
-# GPU model from nvidia-smi -> compact tag like RTX5090, RTX4090, RTX3090
 GPU_RAW="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
 GPU_TAG="$(echo "$GPU_RAW" | grep -oiE 'RTX *[0-9]{4} *(Ti|SUPER)?' | head -1 | tr -d ' ' | tr 'a-z' 'A-Z')"
 [ -z "$GPU_TAG" ] && GPU_TAG="GPU"
 NGPU="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | wc -l | tr -d ' ')"
+[ -z "$NGPU" ] && NGPU=1
 
 WORKER="${GPU_TAG}-${VASTID}"
 echo "    rig id:   $VASTID"
@@ -48,23 +60,23 @@ if [ ! -x "$SRB_DIR/SRBMiner-MULTI" ]; then
   curl -L -o srbminer.tar.gz "$SRB_URL" && tar xzf srbminer.tar.gz
 fi
 if [ ! -x "$SRB_DIR/SRBMiner-MULTI" ]; then
-  echo "    ERROR: SRBMiner not found at $SRB_DIR after download. Check the URL/version."
-  exit 1
+  echo "    ERROR: SRBMiner not found after download."; exit 1
 fi
 
-echo "==> [4/6] writing the reporter (pushes real hashrate to your Mac)"
+echo "==> [4/6] writing the reporter (sends REAL gpu name + hashrate)"
 cat > /root/srb-report.sh << 'REPEOF'
 #!/usr/bin/env bash
 MAC_IP="${MAC_IP:-173.239.94.174}"
 STATS_PORT="${STATS_PORT:-9101}"
 API_PORT="${API_PORT:-21555}"
 WORKER="${WORKER:-$(hostname)}"
+GPU_NAME="${GPU_NAME:-}"
 while true; do
   J="$(curl -s --max-time 4 http://127.0.0.1:${API_PORT}/ 2>/dev/null)"
   if [ -n "$J" ]; then
-    python3 - "$J" "$WORKER" "$MAC_IP" "$STATS_PORT" << 'PYEOF'
+    python3 - "$J" "$WORKER" "$MAC_IP" "$STATS_PORT" "$GPU_NAME" << 'PYEOF'
 import sys, json, urllib.request
-raw, worker, mac, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+raw, worker, mac, port, gpu = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 try:
     d = json.loads(raw); alg = d.get("algorithms",[{}])[0]
     hr = alg.get("hashrate",{}).get("gpu",{})
@@ -73,7 +85,7 @@ try:
     acc = sum((alg.get("gpu_accepted_shares",{}) or {}).values())
     rej = sum((alg.get("gpu_rejected_shares",{}) or {}).values())
     payload = json.dumps({"worker":worker,"hashrate_ths":total_hs/1e12,
-                          "gpu":"","gpu_count":max(ngpu,1),"accepted":acc,"rejected":rej}).encode()
+                          "gpu":gpu,"gpu_count":max(ngpu,1),"accepted":acc,"rejected":rej}).encode()
     req = urllib.request.Request(f"http://{mac}:{port}/report", data=payload,
                                  headers={"Content-Type":"application/json"})
     urllib.request.urlopen(req, timeout=4).read()
@@ -86,13 +98,12 @@ done
 REPEOF
 chmod +x /root/srb-report.sh
 
-echo "==> [5/6] starting the reporter (detached, survives logout)"
-WORKER="$WORKER" MAC_IP="$MAC_IP" STATS_PORT="$STATS_PORT" API_PORT="$API_PORT" \
+echo "==> [5/6] starting the reporter (detached)"
+WORKER="$WORKER" MAC_IP="$MAC_IP" STATS_PORT="$STATS_PORT" API_PORT="$API_PORT" GPU_NAME="$GPU_RAW" \
   nohup bash /root/srb-report.sh > /root/reporter.log 2>&1 &
 echo "    reporter pid $!"
 
-echo "==> [6/6] launching SRBMiner (foreground) -> pool ${MAC_IP}:${POOL_PORT}, worker ${WORKER}"
-echo "    (Ctrl-C stops the miner; the reporter keeps running. Re-run this script to restart clean.)"
+echo "==> [6/6] launching SRBMiner -> ${MAC_IP}:${POOL_PORT}, worker ${WORKER}"
 sleep 1
 cd "$SRB_DIR"
 exec ./SRBMiner-MULTI --algorithm pearlhash \
